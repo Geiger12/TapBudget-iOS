@@ -144,13 +144,28 @@ enum ItemType: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// How often a bill or money in repeats. Saved as "monthly", "weekly" or "biweekly". The web app knows monthly and biweekly only.
+enum Freq: String, CaseIterable, Identifiable {
+    case monthly, weekly, biweekly
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .monthly: return "Every month"
+        case .weekly: return "Every week"
+        case .biweekly: return "Every 2 weeks"
+        }
+    }
+    /// Days between payments for the ones that follow a date; nil for monthly.
+    var stepDays: Int? { self == .weekly ? 7 : (self == .biweekly ? 14 : nil) }
+}
+
 struct Item: Identifiable, Codable, Hashable {
     var id: String = UUID().uuidString
     var name: String
     var type: ItemType
     var amount: Double
     var account: String = ""
-    var biweekly: Bool = false
+    var freq: Freq = .monthly
     var day: Int? = nil
     var anchor: String? = nil
     var automatic: Bool = false
@@ -159,10 +174,10 @@ struct Item: Identifiable, Codable, Hashable {
 
     enum CodingKeys: String, CodingKey { case id, name, type, amount, account, freq, day, anchor, recurring, autoSince, order }
 
-    init(id: String = UUID().uuidString, name: String, type: ItemType, amount: Double, account: String = "", biweekly: Bool = false,
+    init(id: String = UUID().uuidString, name: String, type: ItemType, amount: Double, account: String = "", freq: Freq = .monthly,
          day: Int? = nil, anchor: String? = nil, automatic: Bool = false, autoSince: String? = nil, order: Int = 0) {
         self.id = id; self.name = name; self.type = type; self.amount = amount; self.account = account
-        self.biweekly = biweekly; self.day = day; self.anchor = anchor; self.automatic = automatic; self.autoSince = autoSince; self.order = order
+        self.freq = freq; self.day = day; self.anchor = anchor; self.automatic = automatic; self.autoSince = autoSince; self.order = order
     }
 
     init(from decoder: Decoder) throws {
@@ -172,7 +187,7 @@ struct Item: Identifiable, Codable, Hashable {
         type = try c.decode(ItemType.self, forKey: .type)
         amount = try c.decodeIfPresent(Double.self, forKey: .amount) ?? 0
         account = try c.decodeIfPresent(String.self, forKey: .account) ?? ""
-        biweekly = (try c.decodeIfPresent(String.self, forKey: .freq)) == "biweekly"
+        freq = (try c.decodeIfPresent(String.self, forKey: .freq)).flatMap { Freq(rawValue: $0) } ?? .monthly
         day = try c.decodeIfPresent(Int.self, forKey: .day)
         anchor = try c.decodeIfPresent(String.self, forKey: .anchor)
         automatic = try c.decodeIfPresent(Bool.self, forKey: .recurring) ?? false
@@ -187,7 +202,7 @@ struct Item: Identifiable, Codable, Hashable {
         try c.encode(type, forKey: .type)
         try c.encode(amount, forKey: .amount)
         try c.encode(account, forKey: .account)
-        try c.encode(biweekly ? "biweekly" : "monthly", forKey: .freq)
+        try c.encode(freq.rawValue, forKey: .freq)
         try c.encodeIfPresent(day, forKey: .day)
         try c.encodeIfPresent(anchor, forKey: .anchor)
         if automatic { try c.encode(true, forKey: .recurring) }
@@ -476,15 +491,15 @@ extension Budget {
 
     func occurrences(of it: Item, in ym: YM) -> [Occurrence] {
         if it.type == .variable { return [Occurrence(key: "\(it.id)_\(ym.key)", due: nil)] }
-        if it.biweekly, let a = it.anchor.flatMap({ YMD(iso: $0) }) {
+        if let step = it.freq.stepDays, let a = it.anchor.flatMap({ YMD(iso: $0) }) {
             let first = ym.day(1).dayNumber, last = ym.day(ym.days).dayNumber, aN = a.dayNumber
-            let n = Int((Double(first - aN) / 14).rounded(.up))
+            let n = Int((Double(first - aN) / Double(step)).rounded(.up))
             var out: [Occurrence] = []
-            var d = aN + n * 14
+            var d = aN + n * step
             while d <= last {
                 let due = YMD(dayNumber: d)
                 out.append(Occurrence(key: "\(it.id)_\(due.iso)", due: due))
-                d += 14
+                d += step
             }
             return out
         }
@@ -1420,7 +1435,7 @@ extension Budget {
             Item(id: "sample-\(id)", name: name, type: .variable, amount: amount, account: "Chequing", order: n)
         }
         b.items = [
-            Item(id: "sample-pay", name: "Paycheck", type: .income, amount: 2150, account: "Chequing", biweekly: true, anchor: anchor.iso, order: 1),
+            Item(id: "sample-pay", name: "Paycheck", type: .income, amount: 2150, account: "Chequing", freq: .biweekly, anchor: anchor.iso, order: 1),
             bill(2, "rent", "Rent", 1350, 1, "E-transfer"),
             bill(3, "streaming", "Streaming", 18, 5, "Credit card"),
             bill(4, "power", "Electricity", 95, 8, "Auto-pay", auto: true),
@@ -2647,7 +2662,7 @@ struct ItemForm: View {
     @State private var name: String
     @State private var type: ItemType
     @State private var amountText: String
-    @State private var biweekly: Bool
+    @State private var freq: Freq
     @State private var dayText: String
     @State private var anchor: Date
     @State private var account: String
@@ -2659,7 +2674,7 @@ struct ItemForm: View {
         _name = State(initialValue: editing?.name ?? "")
         _type = State(initialValue: editing?.type ?? .bill)
         _amountText = State(initialValue: editing.map { $0.amount == $0.amount.rounded() ? String(Int($0.amount)) : String($0.amount) } ?? "")
-        _biweekly = State(initialValue: editing?.biweekly ?? false)
+        _freq = State(initialValue: editing?.freq ?? .monthly)
         _dayText = State(initialValue: editing?.day.map { String($0) } ?? "")
         _anchor = State(initialValue: editing?.anchor.flatMap { YMD(iso: $0)?.date } ?? Date())
         _account = State(initialValue: editing?.account ?? "")
@@ -2680,13 +2695,12 @@ struct ItemForm: View {
                 Section {
                     TextField("Amount", text: $amountText).keyboardType(.decimalPad)
                     if type != .variable {
-                        Picker("How often", selection: $biweekly) {
-                            Text("Every month").tag(false)
-                            Text("Every 2 weeks").tag(true)
+                        Picker("How often", selection: $freq) {
+                            ForEach(Freq.allCases) { f in Text(f.label).tag(f) }
                         }
                     }
-                    if biweekly && type != .variable {
-                        DatePicker("First date", selection: $anchor, displayedComponents: .date)
+                    if freq != .monthly && type != .variable {
+                        DatePicker(freq == .weekly ? "One of the dates" : "First date", selection: $anchor, displayedComponents: .date)
                     } else {
                         TextField(type == .variable ? "Day of the month (optional)" : "Due day of the month (1–31)", text: $dayText)
                             .keyboardType(.numberPad)
@@ -2727,15 +2741,15 @@ struct ItemForm: View {
         item.account = account.trimmingCharacters(in: .whitespaces)
         let dayTrim = dayText.trimmingCharacters(in: .whitespaces)
         if type == .variable {
-            item.biweekly = false; item.anchor = nil
+            item.freq = .monthly; item.anchor = nil
             if dayTrim.isEmpty { item.day = nil }
             else if let d = Int(dayTrim), (1...31).contains(d) { item.day = d }
             else { error = "Please enter a day from 1 to 31, or leave it empty."; return }
-        } else if biweekly {
-            item.biweekly = true; item.anchor = YMD(date: anchor).iso; item.day = nil
+        } else if freq != .monthly {
+            item.freq = freq; item.anchor = YMD(date: anchor).iso; item.day = nil
         } else {
             guard let d = Int(dayTrim), (1...31).contains(d) else { error = "Please enter a due day from 1 to 31."; return }
-            item.biweekly = false; item.anchor = nil; item.day = d
+            item.freq = .monthly; item.anchor = nil; item.day = d
         }
         if type == .bill && automatic {
             if !item.automatic { item.autoSince = YMD.today.iso }
@@ -3771,7 +3785,11 @@ struct ItemsListSheet: View {
 
     private func detail(_ it: Item) -> String {
         if it.type == .variable { return it.day.map { "Budget · on the \(ordinal($0))" } ?? "Budget · spread through the month" }
-        if it.biweekly { return "Every 2 weeks" }
+        if it.freq == .biweekly { return "Every 2 weeks" }
+        if it.freq == .weekly {
+            let wd = it.anchor.flatMap { YMD(iso: $0) }.map { $0.date.formatted(.dateTime.weekday(.wide)) }
+            return wd.map { "Every \($0)" } ?? "Every week"
+        }
         return "The \(ordinal(it.day ?? 1)) of each month"
     }
 
