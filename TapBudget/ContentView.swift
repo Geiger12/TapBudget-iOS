@@ -91,6 +91,11 @@ struct YM: Hashable, Comparable {
 
     init(y: Int, m: Int) { self.y = y; self.m = m }
     init(index: Int) { self.y = index / 12; self.m = index % 12 + 1 }
+    init?(key: String) {
+        let p = key.split(separator: "-")
+        guard p.count == 2, let y = Int(p[0]), let m = Int(p[1]), (1...12).contains(m) else { return nil }
+        self.init(y: y, m: m)
+    }
 
     var index: Int { y * 12 + (m - 1) }
     static func < (a: YM, b: YM) -> Bool { a.index < b.index }
@@ -171,13 +176,17 @@ struct Item: Identifiable, Codable, Hashable {
     var automatic: Bool = false
     var autoSince: String? = nil
     var order: Int = 0
+    var month: String? = nil            // "2026-12": the item is just for that month and does not repeat
 
-    enum CodingKeys: String, CodingKey { case id, name, type, amount, account, freq, day, anchor, recurring, autoSince, order }
+    enum CodingKeys: String, CodingKey { case id, name, type, amount, account, freq, day, anchor, recurring, autoSince, order, month }
+
+    /// False for a "just this month" item in any other month.
+    func shows(in ym: YM) -> Bool { month == nil || month == ym.key }
 
     init(id: String = UUID().uuidString, name: String, type: ItemType, amount: Double, account: String = "", freq: Freq = .monthly,
-         day: Int? = nil, anchor: String? = nil, automatic: Bool = false, autoSince: String? = nil, order: Int = 0) {
+         day: Int? = nil, anchor: String? = nil, automatic: Bool = false, autoSince: String? = nil, order: Int = 0, month: String? = nil) {
         self.id = id; self.name = name; self.type = type; self.amount = amount; self.account = account
-        self.freq = freq; self.day = day; self.anchor = anchor; self.automatic = automatic; self.autoSince = autoSince; self.order = order
+        self.freq = freq; self.day = day; self.anchor = anchor; self.automatic = automatic; self.autoSince = autoSince; self.order = order; self.month = month
     }
 
     init(from decoder: Decoder) throws {
@@ -193,6 +202,8 @@ struct Item: Identifiable, Codable, Hashable {
         automatic = try c.decodeIfPresent(Bool.self, forKey: .recurring) ?? false
         autoSince = try c.decodeIfPresent(String.self, forKey: .autoSince)
         order = try c.decodeIfPresent(Int.self, forKey: .order) ?? 0
+        let mo: String? = (try? c.decodeIfPresent(String.self, forKey: .month)) ?? nil      // forgiving: a bad value never stops the budget opening
+        month = mo.flatMap { YM(key: $0) != nil ? $0 : nil }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -208,6 +219,7 @@ struct Item: Identifiable, Codable, Hashable {
         if automatic { try c.encode(true, forKey: .recurring) }
         try c.encodeIfPresent(autoSince, forKey: .autoSince)
         try c.encode(order, forKey: .order)
+        try c.encodeIfPresent(month, forKey: .month)
     }
 }
 
@@ -429,8 +441,9 @@ struct Budget: Identifiable, Codable {
     var cash = Cash()
     var isSample = false
     var theme = Theme()
+    var big: [BigCost] = []
 
-    enum CodingKeys: String, CodingKey { case id, name, items, paid = "pay", loans, cash, isSample = "sample", theme }
+    enum CodingKeys: String, CodingKey { case id, name, items, paid = "pay", loans, cash, isSample = "sample", theme, big }
 
     init(id: String = UUID().uuidString, name: String) { self.id = id; self.name = name }
 
@@ -444,6 +457,64 @@ struct Budget: Identifiable, Codable {
         cash = try c.decodeIfPresent(Cash.self, forKey: .cash) ?? Cash()
         isSample = try c.decodeIfPresent(Bool.self, forKey: .isSample) ?? false
         theme = (try? c.decodeIfPresent(Theme.self, forKey: .theme)) ?? Theme()
+        big = (try? c.decodeIfPresent([BigCost].self, forKey: .big)) ?? []
+    }
+}
+
+// MARK: - Big costs: a large cost paid in one or more payments (same JSON as the web app: "big")
+
+struct BigPay: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var on: String                      // "2026-12-03", the day it was paid
+    var amt: Double
+    var note: String = ""
+
+    enum CodingKeys: String, CodingKey { case id, on, amt, note }
+
+    init(id: String = UUID().uuidString, on: String, amt: Double, note: String = "") { self.id = id; self.on = on; self.amt = amt; self.note = note }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        on = (try? c.decodeIfPresent(String.self, forKey: .on)) ?? YMD.today.iso
+        amt = max(0, (try? c.decodeIfPresent(Double.self, forKey: .amt)) ?? 0)
+        note = (try? c.decodeIfPresent(String.self, forKey: .note)) ?? ""
+    }
+}
+
+struct BigCost: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var name: String
+    var total: Double
+    var due: String                     // "2026-12-15"
+    var payments: [BigPay] = []
+
+    enum CodingKeys: String, CodingKey { case id, name, total, due, payments }
+
+    init(id: String = UUID().uuidString, name: String, total: Double, due: String, payments: [BigPay] = []) {
+        self.id = id; self.name = name; self.total = total; self.due = due; self.payments = payments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "Big cost"
+        total = max(0, (try? c.decodeIfPresent(Double.self, forKey: .total)) ?? 0)
+        let d = (try? c.decodeIfPresent(String.self, forKey: .due)) ?? nil
+        due = d.flatMap { YMD(iso: $0) != nil ? $0 : nil } ?? YMD.today.iso
+        payments = ((try? c.decodeIfPresent([BigPay].self, forKey: .payments)) ?? []).filter { YMD(iso: $0.on) != nil }.sorted { $0.on < $1.on }
+    }
+
+    var paid: Double { round2(payments.reduce(0) { $0 + $1.amt }) }
+    var left: Double { max(0, round2(total - paid)) }
+    var isPaid: Bool { total > 0 && left < 0.005 }
+    var dueDay: YMD { YMD(iso: due) ?? .today }
+    /// What is still to pay sits on the due day, or on today once the due day has passed.
+    var leftDay: YMD { max(dueDay, YMD.today) }
+    var status: (title: String, color: Color) {
+        if isPaid { return ("Paid", Color.green) }
+        if paid > 0 { return ("Part paid", Color.yellow) }
+        return ("Planned", Color.blue)
     }
 }
 
@@ -490,6 +561,7 @@ extension Budget {
     // MARK: Occurrences and rows
 
     func occurrences(of it: Item, in ym: YM) -> [Occurrence] {
+        guard it.shows(in: ym) else { return [] }
         if it.type == .variable { return [Occurrence(key: "\(it.id)_\(ym.key)", due: nil)] }
         if let step = it.freq.stepDays, let a = it.anchor.flatMap({ YMD(iso: $0) }) {
             let first = ym.day(1).dayNumber, last = ym.day(ym.days).dayNumber, aN = a.dayNumber
@@ -539,7 +611,7 @@ extension Budget {
                 if r.isPaid { s.billsPaid += 1 } else { s.billsLeft += r.item.amount }
             }
         }
-        for it in items where it.type == .variable {
+        for it in items where it.type == .variable && it.shows(in: ym) {
             s.planned += it.amount
             s.spent += spent(it, in: ym)
         }
@@ -591,7 +663,7 @@ extension Budget {
         var rows: [Step] = []
         var vars: [Item] = []
         for it in items {
-            if it.type == .variable { vars.append(it); continue }
+            if it.type == .variable { if it.shows(in: ym) { vars.append(it) }; continue }
             for o in occurrences(of: it, in: ym) {
                 guard let due = o.due else { continue }
                 let amt = paid[o.key]?.amt ?? it.amount
@@ -599,6 +671,10 @@ extension Budget {
             }
         }
         if c.spend && !vars.isEmpty { rows += spendSteps(in: ym, items: vars) }
+        for b in big {                                   // big costs: each payment on its day, what is left on the due day
+            for p in b.payments { if let d = YMD(iso: p.on), d.ym == ym { rows.append(Step(due: d, name: b.name, amt: -p.amt, income: false, spend: false)) } }
+            if b.left > 0 && b.leftDay.ym == ym { rows.append(Step(due: b.leftDay, name: "\(b.name) (to pay)", amt: -b.left, income: false, spend: false)) }
+        }
         return rows.sorted { a, b in
             if a.due != b.due { return a.due < b.due }
             if a.income != b.income { return a.income }
@@ -1044,6 +1120,9 @@ enum SheetKind: Identifiable {
     case allItems               // Edit items
     case about
     case restore                // asks how to restore a backup file
+    case newItem(ItemType, Bool)  // a new item of a type, "just this month" or not
+    case bigCost(BigCost?)      // nil = a new big cost
+    case bigPayment(String)     // a payment toward the big cost with this id
 
     var id: String {
         switch self {
@@ -1056,6 +1135,9 @@ enum SheetKind: Identifiable {
         case .allItems: return "items"
         case .about: return "about"
         case .restore: return "restore"
+        case .newItem(let t, let once): return "new-\(t.rawValue)-\(once)"
+        case .bigCost(let c): return "big-\(c?.id ?? "new")"
+        case .bigPayment(let id): return "bigpay-\(id)"
         }
     }
 }
@@ -1260,6 +1342,31 @@ final class BudgetStore {
 
     func delete(_ loan: Loan) { update { $0.loans.removeAll { $0.id == loan.id } } }
 
+    // MARK: Big costs
+
+    func upsert(_ cost: BigCost) {
+        update { b in
+            if let i = b.big.firstIndex(where: { $0.id == cost.id }) { b.big[i] = cost } else { b.big.append(cost) }
+        }
+    }
+
+    func delete(_ cost: BigCost) { update { $0.big.removeAll { $0.id == cost.id } } }
+
+    func addPayment(_ p: BigPay, to costID: String) {
+        update { b in
+            guard let i = b.big.firstIndex(where: { $0.id == costID }) else { return }
+            b.big[i].payments.append(p)
+            b.big[i].payments.sort { $0.on < $1.on }
+        }
+    }
+
+    func removePayment(_ payID: String, from costID: String) {
+        update { b in
+            guard let i = b.big.firstIndex(where: { $0.id == costID }) else { return }
+            b.big[i].payments.removeAll { $0.id == payID }
+        }
+    }
+
     func checkIn(_ loan: Loan, balance: Double) {
         update { b in
             guard let i = b.loans.firstIndex(where: { $0.id == loan.id }) else { return }
@@ -1276,25 +1383,26 @@ final class BudgetStore {
         var pay: [String: Pay]?
         var loans: [Loan]?
         var cash: Cash?
+        var big: [BigCost]?
         var budgets: [Backup]?            // only in an "all budgets" file
     }
 
     func exportJSON() -> String {
-        struct Out: Encodable { var app = "budget-tracker"; var version = 2; var name: String; var items: [Item]; var pay: [String: Pay]; var loans: [Loan]; var cash: Cash }
+        struct Out: Encodable { var app = "budget-tracker"; var version = 2; var name: String; var items: [Item]; var pay: [String: Pay]; var loans: [Loan]; var cash: Cash; var big: [BigCost] }
         let b = budget
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? e.encode(Out(name: b.name, items: b.items, pay: b.paid, loans: b.loans, cash: b.cash)) else { return "{}" }
+        guard let data = try? e.encode(Out(name: b.name, items: b.items, pay: b.paid, loans: b.loans, cash: b.cash, big: b.big)) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
 
     /// Everything in every budget, in one file. Each budget is in the same shape as a normal backup.
     func exportAllJSON() -> String {
-        struct One: Encodable { var name: String; var items: [Item]; var pay: [String: Pay]; var loans: [Loan]; var cash: Cash }
+        struct One: Encodable { var name: String; var items: [Item]; var pay: [String: Pay]; var loans: [Loan]; var cash: Cash; var big: [BigCost] }
         struct Out: Encodable { var app = "budget-tracker"; var version = 2; var kind = "all-budgets"; var budgets: [One] }
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let all = library.budgets.map { One(name: $0.name, items: $0.items, pay: $0.paid, loans: $0.loans, cash: $0.cash) }
+        let all = library.budgets.map { One(name: $0.name, items: $0.items, pay: $0.paid, loans: $0.loans, cash: $0.cash, big: $0.big) }
         guard let data = try? e.encode(Out(budgets: all)) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
@@ -1316,14 +1424,15 @@ final class BudgetStore {
         for (n, p) in (file.budgets ?? [file]).enumerated() {
             let items = p.items ?? []
             let loans = p.loans ?? []
-            if items.isEmpty && loans.isEmpty { continue }
+            if items.isEmpty && loans.isEmpty && (p.big ?? []).isEmpty { continue }
             let clean = (p.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var b = Budget(name: clean.isEmpty ? Budget.nameFromFile(fileName, number: n + 1) : String(clean.prefix(60)))
             b.items = items
             b.paid = p.pay ?? [:]
             b.loans = loans
             b.cash = p.cash ?? Cash()
-            parts.append(PendingRestore.Part(budget: b, hasLoans: p.loans != nil, hasCash: p.cash != nil))
+            b.big = p.big ?? []
+            parts.append(PendingRestore.Part(budget: b, hasLoans: p.loans != nil, hasCash: p.cash != nil, hasBig: p.big != nil))
         }
         return parts.isEmpty ? nil : PendingRestore(parts: parts, fileName: fileName)
     }
@@ -1364,6 +1473,7 @@ final class BudgetStore {
                 b.paid = incoming.paid
                 if part.hasLoans { b.loans = incoming.loans }
                 if part.hasCash { b.cash = incoming.cash }
+                if part.hasBig { b.big = incoming.big }
             } else {
                 // merge: add and update, keep the rest. The backup wins where both have the same id or date.
                 var items = b.items
@@ -1372,6 +1482,13 @@ final class BudgetStore {
                 }
                 b.items = items
                 b.paid.merge(incoming.paid) { _, new in new }
+                if part.hasBig {
+                    var big = b.big
+                    for c in incoming.big {
+                        if let k = big.firstIndex(where: { $0.id == c.id }) { big[k] = c } else { big.append(c) }
+                    }
+                    b.big = big
+                }
                 if part.hasLoans {
                     var loans = b.loans
                     for l in incoming.loans {
@@ -1486,6 +1603,7 @@ struct PendingRestore: Identifiable {
         var budget: Budget
         var hasLoans: Bool          // the file had a loans list, so it may replace the loans
         var hasCash: Bool           // the file had balances, so it may replace the balances
+        var hasBig = false          // the file had big costs, so it may replace them
     }
     let id = UUID()
     var parts: [Part]
@@ -1781,6 +1899,9 @@ struct SheetRouter: View {
         case .allItems: ItemsListSheet()
         case .about: AboutSheet()
         case .restore: RestoreSheet()
+        case .newItem(let t, let once): ItemForm(editing: nil, presetType: t, presetOnce: once)
+        case .bigCost(let c): BigCostForm(editing: c)
+        case .bigPayment(let id): BigPaymentForm(costID: id)
         }
     }
 }
@@ -2026,6 +2147,7 @@ struct BillRowView: View {
                                 Text(row.due.nice)
                                 if !row.item.account.isEmpty { Text("· \(row.item.account)") }
                                 if row.item.automatic { Image(systemName: "lock.fill") }
+                                if row.item.month != nil { Text("· One time") }
                                 if late { Text("Late").bold().foregroundStyle(Color.red) }
                             }
                             .font(.footnote)
@@ -2050,6 +2172,10 @@ struct BillRowView: View {
         .swipeActions(edge: .leading) {
             Button { store.setPaid(row, !row.isPaid) } label: { Label(row.isPaid ? "Undo" : "Paid", systemImage: "checkmark") }
                 .tint(row.isPaid ? Color.gray : Color.green)
+        }
+        .swipeActions(edge: .trailing) {
+            Button { store.sheet = .item(row.item) } label: { Label("Edit", systemImage: "pencil") }
+                .tint(Color.blue)
         }
     }
 }
@@ -2097,44 +2223,350 @@ struct BillDetail: View {
 
 // MARK: - Spending
 
+/// The three tabs at the top of Spending.
+enum SpendTab: String, CaseIterable, Identifiable {
+    case monthly, oneTime, big
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .monthly: return "Every month"
+        case .oneTime: return "One-time"
+        case .big: return "Big costs"
+        }
+    }
+}
+
 struct SpendingTab: View {
     @Environment(BudgetStore.self) private var store
+    @AppStorage("spendTab") private var tab: SpendTab = .monthly
+    @State private var pendingDelete: Item?
 
     var body: some View {
-        let items = store.budget.items.filter { $0.type == .variable }
-        let s = store.budget.stats(in: store.viewing)
-        let frac = s.planned > 0 ? min(1, s.spent / s.planned) : 0.0
+        let ym = store.viewing
+        let once = tab == .oneTime
+        let items = store.budget.items.filter { $0.type == .variable && $0.shows(in: ym) && (once ? $0.month != nil : $0.month == nil) }
+        let spent = items.reduce(0.0) { $0 + store.budget.spent($1, in: ym) }
+        let planned = items.reduce(0.0) { $0 + $1.amount }
+        let frac = planned > 0 ? min(1, spent / planned) : 0.0
         NavigationStack {
             List {
                 Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Spent this month").font(.subheadline)
-                            Spacer()
-                            Text("\(money(s.spent)) of \(money(s.planned))").font(.headline).monospacedDigit()
+                    Picker("Kind of spending", selection: $tab) {
+                        ForEach(SpendTab.allCases) { t in Text(t.title).tag(t) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .listRowBackground(Color.clear)
+                if tab == .big {
+                    BigCostsSection()
+                } else {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(once ? "One-time costs in \(Calendar.current.monthSymbols[ym.m - 1])" : "Spent this month").font(.subheadline)
+                                Spacer()
+                                Text("\(money(spent)) of \(money(planned))").font(.headline).monospacedDigit()
+                            }
+                            ProgressView(value: frac).tint(spent > planned ? Color.red : Color.orange)
                         }
-                        ProgressView(value: frac).tint(s.spent > s.planned ? Color.red : Color.orange)
+                    }
+                    if items.isEmpty {
+                        ContentUnavailableView(once ? "No one-time costs in \(ym.title)" : "No monthly budgets yet", systemImage: once ? "calendar.badge.plus" : "cart",
+                                               description: Text(once ? "A one-time cost, like a vet bill or a school trip, shows in this month only." : "A monthly budget you spend from, like groceries or gas."))
+                    }
+                    ForEach(items) { it in SpendRow(item: it, onDelete: { gone in pendingDelete = gone }) }
+                    Section {
+                        Button {
+                            store.sheet = .newItem(.variable, once)
+                        } label: {
+                            Label(once ? "Add a one-time cost for \(ym.title)" : "Add a monthly budget", systemImage: "plus")
+                        }
                     }
                 }
-                if items.isEmpty {
-                    ContentUnavailableView("No everyday spending yet", systemImage: "cart",
-                                           description: Text("Tap + and choose Everyday spending to add a monthly budget, like groceries."))
-                }
-                ForEach(items) { SpendRow(item: $0) }
             }
             .scrollContentBackground(.hidden)
             .background { Backdrop() }
             .budgetChrome("Spending")
+            .confirmationDialog("Delete “\(pendingDelete?.name ?? "")”?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+                                titleVisibility: .visible, presenting: pendingDelete) { it in
+                Button("Delete", role: .destructive) { store.delete(it); store.say("Deleted “\(it.name)”.") }
+                Button("Cancel", role: .cancel) {}
+            } message: { it in
+                Text(it.month != nil ? "It is just for this month. What you typed as spent is removed too."
+                                     : "It repeats every month. Deleting it removes it, and what you typed as spent, from every month.")
+            }
         }
+    }
+}
+
+// MARK: - Big costs
+
+/// The Big costs tab: totals, one card per cost, and a button to add one.
+struct BigCostsSection: View {
+    @Environment(BudgetStore.self) private var store
+
+    private func stat(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.headline).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        let costs = store.budget.big.sorted { a, b in
+            if a.isPaid != b.isPaid { return !a.isPaid }
+            return a.due < b.due
+        }
+        let planned = costs.reduce(0.0) { $0 + $1.total }
+        let paid = costs.reduce(0.0) { $0 + min($1.paid, $1.total) }
+        Section {
+            HStack(spacing: 12) {
+                stat("Planned", money(planned, whole: true))
+                stat("Paid so far", money(paid, whole: true))
+                stat("Still to pay", money(max(0, planned - paid), whole: true))
+            }
+        }
+        if costs.isEmpty {
+            Section {
+                ContentUnavailableView("No big costs yet", systemImage: "wrench.and.screwdriver",
+                                       description: Text("A big cost, like a car repair, can be paid in parts. Each payment shows on the cash flow on its day."))
+            }
+        }
+        ForEach(costs) { c in
+            Section { BigCostCard(cost: c) }
+        }
+        Section {
+            Button { store.sheet = .bigCost(nil) } label: { Label("Add a big cost", systemImage: "plus") }
+        } footer: {
+            Text("Big costs keep their payments from month to month, and a paid one stays here as a record. What is still to pay shows on the cash flow on its due date.")
+        }
+    }
+}
+
+struct BigCostCard: View {
+    @Environment(BudgetStore.self) private var store
+    @Environment(\.palette) private var palette
+    let cost: BigCost
+
+    var body: some View {
+        let frac = cost.total > 0 ? min(1, cost.paid / cost.total) : 0.0
+        let st = cost.status
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(cost.name).font(.headline)
+                Spacer()
+                Text(st.title)
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(st.color.opacity(0.25), in: Capsule())
+            }
+            HStack {
+                Text(cost.isPaid ? "Paid in full" : "Due \(cost.dueDay.nice)")
+                Spacer()
+                Text("\(money(cost.paid)) of \(money(cost.total))").monospacedDigit()
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            ProgressView(value: frac).tint(cost.isPaid ? Color.green : palette.accent)
+            if !cost.payments.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(cost.payments) { p in
+                        HStack {
+                            Text((YMD(iso: p.on)?.nice ?? p.on) + (p.note.isEmpty ? "" : " · \(p.note)"))
+                            Spacer()
+                            Text(money(p.amt)).monospacedDigit()
+                        }
+                    }
+                    if cost.left > 0 {
+                        HStack {
+                            Text("\(cost.leftDay.nice) · Still to pay")
+                            Spacer()
+                            Text(money(cost.left)).monospacedDigit()
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.footnote)
+            }
+            HStack(spacing: 10) {
+                if !cost.isPaid {
+                    Button { store.sheet = .bigPayment(cost.id) } label: { Text("Add a payment").frame(maxWidth: .infinity) }
+                        .themedButton(prominent: true)
+                }
+                Button { store.sheet = .bigCost(cost) } label: { Text("Edit") }
+                    .themedButton()
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+struct BigCostForm: View {
+    @Environment(BudgetStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let editing: BigCost?
+    @State private var name: String
+    @State private var totalText: String
+    @State private var due: Date
+    @State private var error: String?
+    @State private var confirmDelete = false
+
+    init(editing: BigCost?) {
+        self.editing = editing
+        _name = State(initialValue: editing?.name ?? "")
+        _totalText = State(initialValue: editing.map { $0.total == $0.total.rounded() ? String(Int($0.total)) : String($0.total) } ?? "")
+        _due = State(initialValue: editing?.dueDay.date ?? Date())
+    }
+
+    var body: some View {
+        let live = editing.flatMap { e in store.budget.big.first(where: { x in x.id == e.id }) }      // payments can change while this is open
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name, like Car repair", text: $name)
+                    TextField("Total cost", text: $totalText).keyboardType(.decimalPad)
+                    DatePicker("Due", selection: $due, displayedComponents: .date)
+                } footer: {
+                    Text("What is still to pay shows on the cash flow on this date.")
+                }
+                if let live, !live.payments.isEmpty {
+                    Section {
+                        ForEach(live.payments) { p in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(money(p.amt)).font(.body.weight(.semibold))
+                                    Text((YMD(iso: p.on)?.nice ?? p.on) + (p.note.isEmpty ? "" : " · \(p.note)")).font(.footnote).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .swipeActions {
+                                Button("Remove", role: .destructive) { store.removePayment(p.id, from: live.id) }
+                            }
+                        }
+                    } header: {
+                        Text("Payments")
+                    } footer: {
+                        Text("Swipe a payment to remove it.")
+                    }
+                }
+                if let error { Section { Text(error).foregroundStyle(Color.red) } }
+                if editing != nil {
+                    Section { Button("Delete this big cost", role: .destructive) { confirmDelete = true } }
+                }
+            }
+            .navigationTitle(editing == nil ? "Add a big cost" : "Edit big cost")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() } }
+            }
+            .confirmationDialog("Delete this big cost?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    if let e = editing { store.delete(e); store.say("Deleted “\(e.name)”.") }
+                    dismiss()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Its payments come off the cash flow too.")
+            }
+        }
+    }
+
+    private func save() {
+        let nm = name.trimmingCharacters(in: .whitespaces)
+        guard !nm.isEmpty else { error = "Please enter a name."; return }
+        guard let t = Double(totalText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")), t > 0 else { error = "Please enter the total cost."; return }
+        let dueISO = YMD(date: due).iso
+        var c = editing.flatMap { e in store.budget.big.first(where: { x in x.id == e.id }) } ?? BigCost(name: nm, total: t, due: dueISO)
+        c.name = nm
+        c.total = round2(t)
+        c.due = dueISO
+        store.upsert(c)
+        store.say(editing == nil ? "Added “\(nm)”." : "Saved “\(nm)”.")
+        dismiss()
+    }
+}
+
+struct BigPaymentForm: View {
+    @Environment(BudgetStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let costID: String
+    @State private var amountText = ""
+    @State private var date = Date()
+    @State private var note = ""
+    @State private var error: String?
+
+    var body: some View {
+        let cost = store.budget.big.first { $0.id == costID }
+        NavigationStack {
+            Form {
+                if let cost {
+                    Section {
+                        LabeledContent("Still to pay", value: money(cost.left))
+                    } header: {
+                        Text(cost.name)
+                    }
+                    Section {
+                        TextField("Amount", text: $amountText).keyboardType(.decimalPad)
+                        DatePicker("Paid on", selection: $date, in: ...Date(), displayedComponents: .date)
+                        TextField("Note (optional), like Deposit", text: $note)
+                    } footer: {
+                        Text("The payment shows on the cash flow on the day you paid it.")
+                    }
+                    if let error { Section { Text(error).foregroundStyle(Color.red) } }
+                } else {
+                    Text("This big cost is gone.")
+                }
+            }
+            .navigationTitle("Add a payment")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() } }
+            }
+            .onAppear {
+                if amountText.isEmpty, let cost {
+                    amountText = cost.left == cost.left.rounded() ? String(Int(cost.left)) : String(cost.left)
+                }
+            }
+        }
+    }
+
+    private func save() {
+        guard let cost = store.budget.big.first(where: { $0.id == costID }) else { dismiss(); return }
+        guard let a = Double(amountText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")), a > 0 else { error = "Please enter the amount you paid."; return }
+        let n = String(note.trimmingCharacters(in: .whitespaces).prefix(60))
+        store.addPayment(BigPay(on: YMD(date: date).iso, amt: round2(a), note: n), to: costID)
+        store.say("\(money(a)) paid toward “\(cost.name)”.")
+        dismiss()
     }
 }
 
 struct SpendRow: View {
     @Environment(BudgetStore.self) private var store
     let item: Item
+    var onDelete: (Item) -> Void = { _ in }
     @State private var text = ""
 
     private func format(_ v: Double) -> String { v <= 0 ? "" : (v == v.rounded() ? String(Int(v)) : String(v)) }
+
+    /// "Budget $600 · this month only · on the 24 · $600 left" (built in steps, so the compiler stays quick)
+    private func subtitle(spent: Double, over: Bool) -> String {
+        var parts = ["Budget \(money(item.amount))"]
+        if item.month != nil { parts.append("this month only") }
+        if let d = item.day { parts.append("on the \(d)") }
+        if !over { parts.append("\(money(item.amount - spent)) left") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Swipe right: add or take off $10. Setting the text saves it, the same as typing.
+    private func bump(_ by: Double) {
+        let now = store.budget.spent(item, in: store.viewing)
+        text = format(max(0, round2(now + by)))
+    }
 
     var body: some View {
         let spent = store.budget.spent(item, in: store.viewing)
@@ -2144,7 +2576,7 @@ struct SpendRow: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name).font(.body.weight(.semibold))
-                    Text("Budget \(money(item.amount))" + (item.day.map { " · on the \($0)" } ?? "") + (over ? "" : " · \(money(item.amount - spent)) left"))
+                    Text(subtitle(spent: spent, over: over))
                         .font(.footnote).foregroundStyle(.secondary)
                     if over { Text("\(money(spent - item.amount)) over").font(.caption.bold()).foregroundStyle(Color.red) }
                 }
@@ -2162,6 +2594,14 @@ struct SpendRow: View {
             ProgressView(value: frac).tint(over ? Color.red : Color.orange)
         }
         .task(id: store.viewing) { text = format(store.budget.spent(item, in: store.viewing)) }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            Button { bump(10) } label: { Label("+$10", systemImage: "plus") }.tint(Color.green)
+            Button { bump(-10) } label: { Label("−$10", systemImage: "minus") }.tint(Color.orange)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button { onDelete(item) } label: { Label("Delete", systemImage: "trash") }.tint(Color.red)
+            Button { store.sheet = .item(item) } label: { Label("Edit", systemImage: "pencil") }.tint(Color.blue)
+        }
     }
 }
 
@@ -2217,7 +2657,7 @@ struct WhereMoneyGoes: View {
     private func shownRows() -> [(name: String, amount: Double)] {
         let b = store.budget
         var totals: [(name: String, amount: Double)] = []
-        for it in b.items where it.type != .income {
+        for it in b.items where it.type != .income && it.shows(in: store.viewing) {
             let times = it.type == .variable ? 1 : max(1, b.occurrences(of: it, in: store.viewing).count)
             totals.append((name: it.name, amount: it.amount * Double(times)))
         }
@@ -2667,19 +3107,24 @@ struct ItemForm: View {
     @State private var anchor: Date
     @State private var account: String
     @State private var automatic: Bool
+    @State private var justThisMonth: Bool
     @State private var error: String?
 
-    init(editing: Item?) {
+    init(editing: Item?, presetType: ItemType? = nil, presetOnce: Bool = false) {
         self.editing = editing
         _name = State(initialValue: editing?.name ?? "")
-        _type = State(initialValue: editing?.type ?? .bill)
+        _type = State(initialValue: editing?.type ?? presetType ?? .bill)
         _amountText = State(initialValue: editing.map { $0.amount == $0.amount.rounded() ? String(Int($0.amount)) : String($0.amount) } ?? "")
         _freq = State(initialValue: editing?.freq ?? .monthly)
         _dayText = State(initialValue: editing?.day.map { String($0) } ?? "")
         _anchor = State(initialValue: editing?.anchor.flatMap { YMD(iso: $0)?.date } ?? Date())
         _account = State(initialValue: editing?.account ?? "")
         _automatic = State(initialValue: editing?.automatic ?? false)
+        _justThisMonth = State(initialValue: editing.map { $0.month != nil } ?? presetOnce)
     }
+
+    /// The month a "just this month" item belongs to: its own, or the month on screen for a new one.
+    private var targetMonth: YM { editing?.month.flatMap { YM(key: $0) } ?? store.viewing }
 
     var body: some View {
         NavigationStack {
@@ -2694,18 +3139,24 @@ struct ItemForm: View {
                 }
                 Section {
                     TextField("Amount", text: $amountText).keyboardType(.decimalPad)
-                    if type != .variable {
+                    if type != .variable && !justThisMonth {
                         Picker("How often", selection: $freq) {
                             ForEach(Freq.allCases) { f in Text(f.label).tag(f) }
                         }
                     }
-                    if freq != .monthly && type != .variable {
+                    if freq != .monthly && type != .variable && !justThisMonth {
                         DatePicker(freq == .weekly ? "One of the dates" : "First date", selection: $anchor, displayedComponents: .date)
                     } else {
                         TextField(type == .variable ? "Day of the month (optional)" : "Due day of the month (1–31)", text: $dayText)
                             .keyboardType(.numberPad)
                     }
                     TextField("Account (optional)", text: $account)
+                }
+                Section {
+                    Toggle("Just \(targetMonth.title)", isOn: $justThisMonth)
+                } footer: {
+                    Text(justThisMonth ? "A one-time item. It shows in \(targetMonth.title) only, so it will not be there next month."
+                                       : "Off: it repeats. Turn it on for a one-time cost, like a vet bill or a school trip.")
                 }
                 if type == .bill {
                     Section {
@@ -2745,12 +3196,14 @@ struct ItemForm: View {
             if dayTrim.isEmpty { item.day = nil }
             else if let d = Int(dayTrim), (1...31).contains(d) { item.day = d }
             else { error = "Please enter a day from 1 to 31, or leave it empty."; return }
-        } else if freq != .monthly {
+        } else if freq != .monthly && !justThisMonth {
             item.freq = freq; item.anchor = YMD(date: anchor).iso; item.day = nil
         } else {
             guard let d = Int(dayTrim), (1...31).contains(d) else { error = "Please enter a due day from 1 to 31."; return }
             item.freq = .monthly; item.anchor = nil; item.day = d
         }
+        item.month = justThisMonth ? targetMonth.key : nil
+        if justThisMonth && type != .variable { item.freq = .monthly }
         if type == .bill && automatic {
             if !item.automatic { item.autoSince = YMD.today.iso }
             item.automatic = true
@@ -2759,7 +3212,7 @@ struct ItemForm: View {
         }
         store.upsert(item)
         if item.automatic { store.applyAutoPay() }
-        store.say(editing == nil ? "Added “\(nm)”." : "Saved “\(nm)”.")
+        store.say(editing == nil ? "Added “\(nm)”" + (item.month != nil ? " for \(targetMonth.title) only." : ".") : "Saved “\(nm)”.")
         dismiss()
     }
 }
@@ -3784,6 +4237,7 @@ struct ItemsListSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private func detail(_ it: Item) -> String {
+        if let m = it.month.flatMap({ YM(key: $0) }) { return "Just \(m.title)" + (it.day.map { ", on the \(ordinal($0))" } ?? "") }
         if it.type == .variable { return it.day.map { "Budget · on the \(ordinal($0))" } ?? "Budget · spread through the month" }
         if it.freq == .biweekly { return "Every 2 weeks" }
         if it.freq == .weekly {
@@ -4268,6 +4722,7 @@ struct RestoreSheet: View {
         var bits = ["\(b.items.count) \(b.items.count == 1 ? "item" : "items")"]
         if !b.paid.isEmpty { bits.append("\(b.paid.count) \(b.paid.count == 1 ? "payment" : "payments") recorded") }
         if !b.loans.isEmpty { bits.append("\(b.loans.count) \(b.loans.count == 1 ? "loan or card" : "loans and cards")") }
+        if !b.big.isEmpty { bits.append("\(b.big.count) \(b.big.count == 1 ? "big cost" : "big costs")") }
         if !b.cash.starts.isEmpty || !b.cash.actuals.isEmpty { bits.append("balances") }
         return bits.joined(separator: ", ")
     }
